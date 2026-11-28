@@ -158,6 +158,53 @@ distilled 8M student.
 Optional promote: copy `outputs/lof_8m` → `best-models/lof_8m` (full teacher)
 or use `lof_8m_prod` as `--model` for batch predict.
 
+### Code student (MutCode edits, no sample ESM2)
+
+The 8M model stays the teacher. The code student reads the MutCode edit
+list and a reference embedding that was computed once per gene. Its sample
+vectors are a pool over those edits, passed through the same comparison
+head. An empty code list scores 0. This does not replace `predict.py`
+until the missense error against the teacher is actually small.
+
+```bash
+# Teacher scores on the cached 8M pools (no new ESM2 pass)
+python scripts/score_teacher_cache.py \
+  --embeddings "$PLMLOF_EMB_DIR_8M/lof/train_embeddings.pt" \
+  --model best-models/lof_8m_prod \
+  --output data/processed/lof/train_soft.pt \
+  --device cpu
+
+python scripts/build_code_cache.py \
+  --parquet data/processed/lof/train.parquet \
+  --embeddings "$PLMLOF_EMB_DIR_8M/lof/train_embeddings.pt" \
+  --soft-targets data/processed/lof/train_soft.pt \
+  --output data/processed/lof/train_codes.pt
+
+python scripts/train_code_student.py \
+  --cache data/processed/lof/train_codes.pt \
+  --output-dir outputs/lof_code \
+  --config configs/code_student.yaml
+
+# Outbreak path: embed each reference gene once, then score codes
+python scripts/embed_reference_store.py \
+  --fasta genes.fa \
+  --output ref_embeddings.pt \
+  --model facebook/esm2_t6_8M_UR50D \
+  --device cuda
+
+python scripts/predict_codes.py \
+  --model outputs/lof_code \
+  --reference genes.fa \
+  --ref-store ref_embeddings.pt \
+  --codes mutation_codes.tsv.gz \
+  --output predictions_codes.tsv
+```
+
+`--numeric-only` trains the baseline that sees edit lengths and position
+but not the inserted or deleted letters. The symbol model is worth keeping
+where it beats that baseline on single-amino-acid edits. Checkpointing
+uses teacher MAE, not wreck AUROC.
+
 ---
 
 ## 3. Predict (compute node)

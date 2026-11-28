@@ -10,8 +10,11 @@ venv/
 # relative-path download run inside data/scripts/).
 /data/raw/
 /data/processed/
-/data/embeddings/
+# Pooled ESM2 caches (35M, 8M, and later). *.pt covers the tensors;
+# the directory rule also keeps encoder.json and any other sidecar out.
+/data/embeddings*/
 data/scripts/data/
+/LandStest/
 *.parquet
 *.zip
 /aws/
