@@ -19,6 +19,7 @@ MAX_EDITS = 16
 INSERT_LEN = 12
 DELETE_LEN = 12
 WINDOW = 21  # odd; edit start sits in the middle when the reference allows it
+REF_MAX_LEN = 1024  # same cap ESM2 used; the reference reader sees this prefix
 
 # start_frac, del_frac, ins_frac, delta_frac, frameshift, codon_aligned, op/5, alphabet
 NUMERIC_DIM = 8
@@ -55,6 +56,28 @@ class CodeFeatures:
     window_ids: torch.Tensor  # [E, WINDOW]
     n_edits: torch.Tensor  # scalar long, count before the cap
     alphabet: int
+
+
+def encode_chain(sequence: str, *, alphabet: str, max_length: int = REF_MAX_LEN) -> torch.Tensor:
+    """Token ids for one chain, right-padded to ``max_length``.
+
+    The reference reader always consumes protein, including when the caller
+    holds DNA: translate first, then call this with ``alphabet="aa"``. Pad id
+    0 is the only mask. No real residue uses 0.
+    """
+    if max_length < 1:
+        raise ValueError(f"max_length must be positive, got {max_length}")
+    try:
+        alphabet_id = {"dna": ALPHABET_DNA, "aa": ALPHABET_AA}[alphabet]
+    except KeyError as exc:
+        raise ValueError("alphabet must be 'dna' or 'aa'") from exc
+    text = sequence.replace("*", "")[:max_length]
+    if not text:
+        raise ValueError("reference sequence is empty")
+    ids = [symbol_id(char, alphabet_id) for char in text]
+    out = torch.zeros(max_length, dtype=torch.long)
+    out[: len(ids)] = torch.tensor(ids, dtype=torch.long)
+    return out
 
 
 def symbol_id(char: str, alphabet: int) -> int:

@@ -23,7 +23,7 @@ from plmlof.code_data import (
 )
 from plmlof.code_model import CodeStudent, CodeTrainer, load_code_students
 from plmlof.code_predict import score_codes
-from plmlof.code_tokens import apply_triples, diff_sequences, featurize
+from plmlof.code_tokens import apply_triples, diff_sequences, encode_chain, featurize
 from plmlof.mutcode import parse_codes, sha256_seq
 
 
@@ -262,3 +262,68 @@ def test_predict_identity_and_snp(tmp_path: Path):
     assert 0.0 < float(results[1]["lof_score"]) < 1.0
     parsed = list(iter_code_table(table))
     assert parsed[1]["codes"] == '[[3,1,"A"]]'
+
+
+def test_reference_sequence_changes_the_vector():
+    torch.manual_seed(0)
+    net = CodeStudent(
+        hidden_size=16, d_model=32, n_layers=1, n_heads=4, head_hidden=8,
+        encode_reference=True, ref_layers=1, ref_latents=4, ref_heads=4, dropout=0.0, encoder_dropout=0.0, ref_dropout=0.0,
+    )
+    net.eval()
+    first, _ = net.reference(encode_chain("MKTLLILAAAA", alphabet="aa").unsqueeze(0))
+    second, _ = net.reference(encode_chain("AAAAAAAAAAA", alphabet="aa").unsqueeze(0))
+    assert first.shape == (1, 16)
+    assert not torch.allclose(first, second)
+
+
+def test_sequence_student_predicts_without_a_store(tmp_path: Path):
+    torch.manual_seed(0)
+    hidden = 16
+    gene = "geneA"
+    reference = "ATGGCTTAA"
+    rows = []
+    for codes, target, split in (
+        ("[]", 0.0, "train"),
+        ('[[6,1,"C"]]', 0.2, "train"),
+        ('[[3,1,"A"]]', 0.4, "val"),
+        ('[[6,1,"G"]]', 0.3, "val"),
+    ):
+        row = row_from_dna_codes(
+            reference, codes, gene=gene, target=target, soft_target=target, encode_reference=True,
+        )
+        row["split"] = split
+        rows.append(row)
+    cache = rows_to_cache(rows, mask_leak=False, hidden_size=hidden, encode_reference=True)
+    assert "ref_mean" not in cache
+    path = tmp_path / "cache.pt"
+    torch.save(cache, path)
+    net = CodeStudent(
+        hidden_size=hidden, d_model=32, n_layers=1, n_heads=4, head_hidden=8,
+        dropout=0.0, encoder_dropout=0.0, encode_reference=True, ref_layers=1, ref_latents=4, ref_dropout=0.0,
+    )
+    trainer = CodeTrainer(
+        net,
+        DataLoader(CodeCacheDataset(path, "train"), batch_size=2, collate_fn=collate_code_batch),
+        DataLoader(CodeCacheDataset(path, "val"), batch_size=2, collate_fn=collate_code_batch),
+        device="cpu",
+        output_dir=tmp_path / "model" / "seed0",
+        distill_alpha=1.0,
+        seed=0,
+    )
+    trainer.train(max_epochs=1, learning_rate=1e-3, patience=1, warmup_ratio=0.0)
+    fasta = tmp_path / "ref.fa"
+    fasta.write_text(f">{gene}\n{reference}\n")
+    table = tmp_path / "codes.tsv"
+    table.write_text(
+        "gene\tsample\tcodes\treference_sha256\ttarget_sha256\n"
+        f"{gene}\ts1\t[]\t{sha256_seq(reference)}\t{sha256_seq(reference)}\n"
+        f"{gene}\ts2\t[[3,1,\"A\"]]\t{sha256_seq(reference)}\t\n"
+    )
+    results = score_codes(table, fasta, None, tmp_path / "model", device=torch.device("cpu"))
+    assert results[0]["route"] == "identity"
+    assert results[0]["lof_score"] == "0.000000"
+    assert results[1]["route"] == "model"
+    assert 0.0 < float(results[1]["lof_score"]) < 1.0
+    loaded = load_code_students(tmp_path / "model", torch.device("cpu"))
+    assert loaded[0].encode_reference

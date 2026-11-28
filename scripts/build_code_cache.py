@@ -9,6 +9,14 @@ Protein path (same row order as an ESM2 embedding cache)::
       --soft-targets data/processed/lof/train_soft.pt \\
       --output data/processed/lof/train_codes.pt
 
+Sequence mode tokenizes the reference protein and does not read ESM2 pools::
+
+    python scripts/build_code_cache.py \\
+      --parquet data/processed/lof/train.parquet \\
+      --soft-targets data/processed/lof/train_soft.pt \\
+      --encode-reference \\
+      --output data/processed/lof/train_codes_seq.pt
+
 MutCode path (reference vectors already embedded)::
 
     python scripts/build_code_cache.py \\
@@ -48,12 +56,18 @@ logger = logging.getLogger(__name__)
 
 def _rows_from_parquet(args: argparse.Namespace) -> tuple[list[dict], int]:
     frame = pd.read_parquet(args.parquet)
-    embeddings = torch.load(args.embeddings, map_location="cpu", weights_only=False)
+    embeddings = None
+    if not args.encode_reference:
+        embeddings = torch.load(args.embeddings, map_location="cpu", weights_only=False)
+        n = len(frame)
+        if int(embeddings["ref_mean"].shape[0]) != n:
+            raise SystemExit(
+                f"parquet rows {n} != embedding rows {embeddings['ref_mean'].shape[0]}"
+            )
+        hidden = int(embeddings["ref_mean"].shape[-1])
+    else:
+        hidden = int(args.hidden_size)
     n = len(frame)
-    if int(embeddings["ref_mean"].shape[0]) != n:
-        raise SystemExit(
-            f"parquet rows {n} != embedding rows {embeddings['ref_mean'].shape[0]}"
-        )
     soft = None
     if args.soft_targets is not None:
         soft = load_aligned_soft_targets(args.soft_targets, n)
@@ -61,9 +75,8 @@ def _rows_from_parquet(args: argparse.Namespace) -> tuple[list[dict], int]:
         soft_column = frame["soft_target"]
     else:
         soft_column = None
-    hidden = int(embeddings["ref_mean"].shape[-1])
     rows: list[dict] = []
-    has_var = "var_mean" in embeddings and "var_max" in embeddings
+    has_var = embeddings is not None and "var_mean" in embeddings and "var_max" in embeddings
     for index in range(n):
         if soft is not None:
             soft_value = float(soft[index])
@@ -90,11 +103,12 @@ def _rows_from_parquet(args: argparse.Namespace) -> tuple[list[dict], int]:
                 dms_zscore=z,
                 protein_id=str(frame["protein_id"].iloc[index]) if "protein_id" in frame.columns else "",
                 channel=str(frame["channel"].iloc[index]) if "channel" in frame.columns else "",
-                ref_mean=embeddings["ref_mean"][index],
-                ref_max=embeddings["ref_max"][index],
+                ref_mean=None if args.encode_reference else embeddings["ref_mean"][index],
+                ref_max=None if args.encode_reference else embeddings["ref_max"][index],
                 teacher_var_mean=embeddings["var_mean"][index] if has_var else None,
                 teacher_var_max=embeddings["var_max"][index] if has_var else None,
                 mask_leak=args.mask_leak,
+                encode_reference=args.encode_reference,
             )
         )
     return rows, hidden
@@ -102,8 +116,8 @@ def _rows_from_parquet(args: argparse.Namespace) -> tuple[list[dict], int]:
 
 def _rows_from_codes(args: argparse.Namespace) -> tuple[list[dict], int]:
     sequences = read_fasta(args.reference)
-    store = load_ref_store(args.ref_store)
-    hidden = int(next(iter(store.values()))[0].shape[-1])
+    store = None if args.encode_reference else load_ref_store(args.ref_store)
+    hidden = int(args.hidden_size) if store is None else int(next(iter(store.values()))[0].shape[-1])
     rows: list[dict] = []
     for raw in iter_code_table(args.codes):
         gene = raw["gene"]
@@ -121,9 +135,11 @@ def _rows_from_codes(args: argparse.Namespace) -> tuple[list[dict], int]:
                 mask_leak=args.mask_leak,
                 reference_sha256=raw["reference_sha256"],
                 target_sha256=raw["target_sha256"],
+                encode_reference=args.encode_reference,
             )
         )
-    attach_store(rows, store, key="gene")
+    if store is not None:
+        attach_store(rows, store, key="gene")
     return rows, hidden
 
 
@@ -132,6 +148,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--parquet", type=Path, default=None)
     parser.add_argument("--embeddings", type=Path, default=None, help="Aligned ESM2 cache with ref_mean/ref_max")
+    parser.add_argument("--hidden-size", type=int, default=320, help="Head width when --encode-reference is set")
+    parser.add_argument(
+        "--encode-reference",
+        action="store_true",
+        help="Tokenize the reference protein. Do not read ESM2 pools.",
+    )
     parser.add_argument("--soft-targets", type=Path, default=None, help="1-D tensor aligned to the parquet, before dedup")
     parser.add_argument("--codes", type=Path, default=None, help="MutCode TSV or LoF matrix")
     parser.add_argument("--reference", type=Path, default=None, help="Reference FASTA for --codes")
@@ -152,10 +174,12 @@ def main() -> None:
     codes = args.codes is not None
     if protein == codes:
         raise SystemExit("pass either --parquet or --codes")
-    if protein and args.embeddings is None:
-        raise SystemExit("--parquet requires --embeddings")
-    if codes and (args.reference is None or args.ref_store is None):
-        raise SystemExit("--codes requires --reference and --ref-store")
+    if protein and not args.encode_reference and args.embeddings is None:
+        raise SystemExit("--parquet requires --embeddings, or pass --encode-reference")
+    if codes and args.reference is None:
+        raise SystemExit("--codes requires --reference")
+    if codes and not args.encode_reference and args.ref_store is None:
+        raise SystemExit("--codes requires --ref-store, or pass --encode-reference")
 
     rows, hidden = _rows_from_parquet(args) if protein else _rows_from_codes(args)
     logger.info("Featurized %s rows", len(rows))
@@ -168,7 +192,12 @@ def main() -> None:
             "No soft targets. The student will train on hard targets only. "
             "Score the 8M cache with scripts/score_teacher_cache.py and pass --soft-targets to distill."
         )
-    cache = rows_to_cache(rows, mask_leak=args.mask_leak, hidden_size=hidden)
+    cache = rows_to_cache(
+        rows,
+        mask_leak=args.mask_leak,
+        hidden_size=hidden,
+        encode_reference=args.encode_reference,
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.save(cache, args.output)
     counts = {name: cache["split"].count(name) for name in ("train", "val", "test")}

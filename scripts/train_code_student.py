@@ -61,6 +61,12 @@ def _train_one(
         val_ds, batch_size=batch, shuffle=False, collate_fn=collate_code_batch,
     )
     use_symbols = bool(model_cfg.get("use_symbols", True))
+    encode_reference = bool(model_cfg.get("encode_reference", False))
+    if encode_reference != train_ds.encode_reference:
+        raise SystemExit(
+            f"cache encode_reference={train_ds.encode_reference} but config says {encode_reference}. "
+            "Rebuild the cache with --encode-reference, or point --config at the matching yaml."
+        )
     net = CodeStudent(
         hidden_size=train_ds.hidden_size,
         head_hidden=int(model_cfg.get("head_hidden", 128)),
@@ -70,6 +76,11 @@ def _train_one(
         n_layers=int(model_cfg.get("n_layers", 2)),
         n_heads=int(model_cfg.get("n_heads", 4)),
         encoder_dropout=float(model_cfg.get("encoder_dropout", 0.1)),
+        encode_reference=encode_reference,
+        ref_layers=int(model_cfg.get("ref_layers", 2)),
+        ref_heads=int(model_cfg.get("ref_heads", 4)),
+        ref_latents=int(model_cfg.get("ref_latents", 8)),
+        ref_dropout=float(model_cfg.get("ref_dropout", model_cfg.get("encoder_dropout", 0.1))),
     )
     trainer = CodeTrainer(
         net,

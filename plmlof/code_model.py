@@ -1,9 +1,10 @@
-"""Code student: MutCode edits plus a stored reference embedding.
+"""Code student: MutCode edits plus a reference representation.
 
-The reference vectors are real ESM2 pools, computed once per reference
-gene. The sample vectors are a pool over the edit list. Those four
-vectors go through the same comparison head as the sequence model, and
-the loss is the same SmoothL1 the sequence trainer uses.
+Two reference modes share the comparison head. The stored-embedding mode
+reads ESM2 mean/max pools. The sequence mode reads the reference protein
+itself, through a handful of latent queries, and never calls ESM2. The
+sample side is always a pool over the edit list. The loss is the same
+SmoothL1 the sequence trainer uses.
 
 Checkpoint selection uses negative teacher MAE when soft labels are
 present. Wreck AUROC saturates on stops and frameshifts, which a numeric
@@ -13,13 +14,14 @@ edit already describes, so it is logged and not used to pick the weights.
 from __future__ import annotations
 
 import logging
+import math
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
 
-from plmlof.code_tokens import NUMERIC_DIM, VOCAB_SIZE
+from plmlof.code_tokens import NUMERIC_DIM, REF_MAX_LEN, VOCAB_SIZE
 from plmlof.model import TaskNet
 from plmlof.trainer import Trainer
 
@@ -144,6 +146,103 @@ class EditEncoder(nn.Module):
         return self.to_mean(cls_out), self.to_max(max_out)
 
 
+def _sinusoidal(length: int, d_model: int) -> torch.Tensor:
+    """Fixed positions. The reader adds these to residue embeddings."""
+    if d_model % 2 != 0:
+        raise ValueError(f"d_model must be even for sinusoidal positions, got {d_model}")
+    position = torch.arange(length, dtype=torch.float32).unsqueeze(1)
+    div = torch.exp(torch.arange(0, d_model, 2, dtype=torch.float32) * (-math.log(10000.0) / d_model))
+    angles = position * div
+    encoded = torch.zeros(length, d_model)
+    encoded[:, 0::2] = torch.sin(angles)
+    encoded[:, 1::2] = torch.cos(angles)
+    return encoded
+
+
+class _LatentLayer(nn.Module):
+    """Latent queries cross-attend to the chain, then a small feed-forward."""
+
+    def __init__(self, d_model: int, n_heads: int, dropout: float):
+        super().__init__()
+        self.norm_q = nn.LayerNorm(d_model)
+        self.norm_kv = nn.LayerNorm(d_model)
+        self.attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
+        self.norm_ff = nn.LayerNorm(d_model)
+        self.ff = nn.Sequential(
+            nn.Linear(d_model, d_model * 4),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model * 4, d_model),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, latents: torch.Tensor, memory: torch.Tensor, pad: torch.Tensor) -> torch.Tensor:
+        query = self.norm_q(latents)
+        context = self.norm_kv(memory)
+        attended, _ = self.attn(query, context, context, key_padding_mask=pad, need_weights=False)
+        latents = latents + attended
+        return latents + self.ff(self.norm_ff(latents))
+
+
+class ReferenceEncoder(nn.Module):
+    """Read a whole reference protein into ``(ref_mean, ref_max)``.
+
+    A few learned queries attend over the chain. Cost follows
+    ``latents × length``, so a 1024-residue gene stays cheap on CPU.
+    Padding id 0 is ignored. The chain is the protein, never the DNA.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        *,
+        d_model: int = 128,
+        n_layers: int = 2,
+        n_heads: int = 4,
+        n_latents: int = 8,
+        max_length: int = REF_MAX_LEN,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model {d_model} must be divisible by n_heads {n_heads}")
+        if n_layers < 1 or n_latents < 1 or max_length < 1:
+            raise ValueError("reference encoder needs positive layers, latents, and max_length")
+        self.hidden_size = int(hidden_size)
+        self.d_model = int(d_model)
+        self.n_layers = int(n_layers)
+        self.n_heads = int(n_heads)
+        self.n_latents = int(n_latents)
+        self.max_length = int(max_length)
+        self.dropout_p = float(dropout)
+        self.token = nn.Embedding(VOCAB_SIZE, self.d_model, padding_idx=0)
+        self.latents = nn.Parameter(torch.randn(1, self.n_latents, self.d_model) * 0.02)
+        self.register_buffer("pos", _sinusoidal(self.max_length, self.d_model), persistent=False)
+        self.layers = nn.ModuleList(
+            [_LatentLayer(self.d_model, self.n_heads, self.dropout_p) for _ in range(self.n_layers)]
+        )
+        self.to_mean = nn.Linear(self.d_model, self.hidden_size)
+        self.to_max = nn.Linear(self.d_model, self.hidden_size)
+
+    def forward(self, ref_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if ref_ids.ndim != 2:
+            raise ValueError(f"ref_ids must be [batch, length], got {tuple(ref_ids.shape)}")
+        if ref_ids.shape[1] > self.max_length:
+            raise ValueError(
+                f"reference length {ref_ids.shape[1]} exceeds the encoder cap {self.max_length}"
+            )
+        present = ref_ids.ne(0)
+        if bool((~present).all(dim=1).any()):
+            raise ValueError("a reference row has no residues")
+        length = ref_ids.shape[1]
+        memory = self.token(ref_ids.long()) + self.pos[:length].unsqueeze(0).to(dtype=self.token.weight.dtype)
+        latents = self.latents.expand(ref_ids.shape[0], -1, -1)
+        pad = ~present
+        for layer in self.layers:
+            latents = layer(latents, memory, pad)
+        return self.to_mean(latents.mean(dim=1)), self.to_max(latents.max(dim=1).values)
+
+
 class CodeStudent(nn.Module):
     """Edit encoder feeding the unchanged comparative LoF head."""
 
@@ -158,12 +257,19 @@ class CodeStudent(nn.Module):
         n_layers: int = 2,
         n_heads: int = 4,
         encoder_dropout: float = 0.1,
+        encode_reference: bool = False,
+        ref_layers: int = 2,
+        ref_heads: int = 4,
+        ref_latents: int = 8,
+        ref_max_length: int = REF_MAX_LEN,
+        ref_dropout: float = 0.1,
     ):
         super().__init__()
         self.hidden_size = int(hidden_size)
         self.task = "lof"
         self.alignment_free = False
         self.mask_leak = False
+        self.encode_reference = bool(encode_reference)
         self.encoder = EditEncoder(
             hidden_size,
             use_symbols=use_symbols,
@@ -171,6 +277,19 @@ class CodeStudent(nn.Module):
             n_layers=n_layers,
             n_heads=n_heads,
             dropout=encoder_dropout,
+        )
+        self.reference = (
+            ReferenceEncoder(
+                hidden_size,
+                d_model=d_model,
+                n_layers=ref_layers,
+                n_heads=ref_heads,
+                n_latents=ref_latents,
+                max_length=ref_max_length,
+                dropout=ref_dropout,
+            )
+            if self.encode_reference
+            else None
         )
         self.head_net = TaskNet(
             hidden_size=hidden_size,
@@ -201,12 +320,25 @@ class CodeStudent(nn.Module):
             batch["n_edits"],
         )
 
+    def reference_pools(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reference mean/max. Sequence mode reads ``ref_ids``; the other mode reads stored ESM2 pools."""
+        if self.encode_reference:
+            if self.reference is None:
+                raise RuntimeError("encode_reference is set but the reference reader is missing")
+            if "ref_ids" not in batch:
+                raise KeyError("sequence-mode student requires ref_ids")
+            return self.reference(batch["ref_ids"])
+        if "ref_mean" not in batch or "ref_max" not in batch:
+            raise KeyError("embedding-mode student requires ref_mean and ref_max")
+        return batch["ref_mean"], batch["ref_max"]
+
     def score(self, batch: dict) -> torch.Tensor:
         """Continuous LoF in (0, 1). Already passed through the head sigmoid."""
+        ref_mean, ref_max = self.reference_pools(batch)
         var_mean, var_max = self.pools(batch)
         return self.head_net.forward_from_cache(
-            batch["ref_mean"],
-            batch["ref_max"],
+            ref_mean,
+            ref_max,
             var_mean,
             var_max,
             batch["nucleotide_features"],
@@ -231,15 +363,22 @@ class CodeTrainer(Trainer):
                 "code_encoder_dropout": net.encoder.dropout_p,
                 "head_hidden": int(net.head.mlp[0].out_features),
                 "mask_leak": False,
+                "encode_reference": net.encode_reference,
+                "ref_layers": net.reference.n_layers if net.reference is not None else 0,
+                "ref_heads": net.reference.n_heads if net.reference is not None else 0,
+                "ref_latents": net.reference.n_latents if net.reference is not None else 0,
+                "ref_max_length": net.reference.max_length if net.reference is not None else 0,
+                "ref_dropout": net.reference.dropout_p if net.reference is not None else 0.0,
             }
         )
         self._warned_embed = False
 
     def _step(self, batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
+        ref_mean, ref_max = self.net.reference_pools(batch)
         var_mean, var_max = self.net.pools(batch)
         raw = self.net.head_net.forward_from_cache(
-            batch["ref_mean"],
-            batch["ref_max"],
+            ref_mean,
+            ref_max,
             var_mean,
             var_max,
             batch["nucleotide_features"],
@@ -307,6 +446,12 @@ def code_student_from_config(config: dict) -> CodeStudent:
         n_layers=int(config.get("code_layers", 2)),
         n_heads=int(config.get("code_heads", 4)),
         encoder_dropout=float(config.get("code_encoder_dropout", 0.1)),
+        encode_reference=bool(config.get("encode_reference", False)),
+        ref_layers=int(config.get("ref_layers", 2)),
+        ref_heads=int(config.get("ref_heads", 4)),
+        ref_latents=int(config.get("ref_latents", 8)),
+        ref_max_length=int(config.get("ref_max_length", REF_MAX_LEN)),
+        ref_dropout=float(config.get("ref_dropout", 0.1)),
     )
 
 
@@ -339,6 +484,8 @@ def load_code_students(model: str | Path, device: torch.device) -> list[CodeStud
         logger.info("Loaded code student %s (epoch %s)", checkpoint_path, blob.get("epoch"))
     if len({net.mask_leak for net in nets}) > 1:
         raise RuntimeError("code-student ensemble disagrees on mask_leak")
+    if len({net.encode_reference for net in nets}) > 1:
+        raise RuntimeError("code-student ensemble disagrees on encode_reference")
     return nets
 
 

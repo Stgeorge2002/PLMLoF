@@ -19,7 +19,7 @@ from pathlib import Path
 import torch
 from torch.utils.data import Dataset
 
-from plmlof.code_tokens import diff_sequences, featurize
+from plmlof.code_tokens import REF_MAX_LEN, diff_sequences, encode_chain, featurize
 from plmlof.data.features import LOF_LEAK_NUC_INDICES, extract_nucleotide_features
 from plmlof.mutcode import apply_edits, parse_codes, read_fasta, sha256_seq, validate_edits
 from plmlof.utils.sequence_utils import translate_dna
@@ -101,6 +101,7 @@ def row_from_proteins(
     teacher_var_mean: torch.Tensor | None = None,
     teacher_var_max: torch.Tensor | None = None,
     mask_leak: bool = False,
+    encode_reference: bool = False,
 ) -> dict:
     """One training row from a protein pair. The diff is the edit list."""
     reference = reference.replace("*", "")
@@ -129,6 +130,7 @@ def row_from_proteins(
             "ref_max": ref_max,
             "teacher_var_mean": teacher_var_mean,
             "teacher_var_max": teacher_var_max,
+            "ref_ids": encode_chain(reference, alphabet="aa") if encode_reference else None,
         }
     )
     return row
@@ -152,6 +154,7 @@ def row_from_dna_codes(
     mask_leak: bool = False,
     reference_sha256: str | None = None,
     target_sha256: str | None = None,
+    encode_reference: bool = False,
 ) -> dict:
     """One row from a MutCode reference and its edit list.
 
@@ -171,6 +174,8 @@ def row_from_dna_codes(
     features = featurize(reference, edits, alphabet="dna")
     ref_aa = translate_dna(reference).replace("*", "")
     var_aa = translate_dna(variant).replace("*", "")
+    if encode_reference and not ref_aa:
+        raise ValueError(f"{gene}: translation is empty, so the reference reader has no protein")
     nucleotide = extract_nucleotide_features(ref_aa, var_aa)
     if mask_leak:
         nucleotide = mask_leak_features(nucleotide)
@@ -196,6 +201,7 @@ def row_from_dna_codes(
             "variant_dna": variant,
             "ref_protein": ref_aa,
             "var_protein": var_aa,
+            "ref_ids": encode_chain(ref_aa, alphabet="aa") if encode_reference else None,
         }
     )
     return row
@@ -229,14 +235,30 @@ def assign_splits(rows: list[dict], mode: str, seed: int = 42) -> None:
         row["split"] = split_name(str(row["gene"]), str(row["codes"]), mode, seed)
 
 
-def rows_to_cache(rows: list[dict], *, mask_leak: bool, hidden_size: int) -> dict:
-    """Stack rows. Every row must already carry ref_mean and ref_max."""
+def rows_to_cache(
+    rows: list[dict],
+    *,
+    mask_leak: bool,
+    hidden_size: int,
+    encode_reference: bool | None = None,
+) -> dict:
+    """Stack rows.
+
+    Sequence mode stores token ids of the reference protein. Embedding mode
+    stores ESM2 ``ref_mean`` and ``ref_max``. A cache is one mode, not a mix.
+    """
     if not rows:
         raise ValueError("no rows to cache")
-    missing = [row["gene"] for row in rows if row.get("ref_mean") is None or row.get("ref_max") is None]
-    if missing:
-        preview = ", ".join(missing[:5])
-        raise ValueError(f"{len(missing)} rows have no reference embedding, including: {preview}")
+    have_ids = [row.get("ref_ids") is not None for row in rows]
+    if encode_reference is None:
+        encode_reference = all(have_ids)
+    if encode_reference and not all(have_ids):
+        raise ValueError("sequence-mode cache has rows without ref_ids")
+    if not encode_reference:
+        missing = [row["gene"] for row in rows if row.get("ref_mean") is None or row.get("ref_max") is None]
+        if missing:
+            preview = ", ".join(missing[:5])
+            raise ValueError(f"{len(missing)} rows have no reference embedding, including: {preview}")
     if any(row["target"] is None and row["soft_target"] is None for row in rows):
         raise ValueError("every row needs target or soft_target")
 
@@ -260,6 +282,7 @@ def rows_to_cache(rows: list[dict], *, mask_leak: bool, hidden_size: int) -> dic
 
     cache = {
         "code_student": True,
+        "encode_reference": bool(encode_reference),
         "mask_leak": bool(mask_leak),
         "hidden_size": int(hidden_size),
         "edit_num": _field("edit_num"),
@@ -269,8 +292,6 @@ def rows_to_cache(rows: list[dict], *, mask_leak: bool, hidden_size: int) -> dic
         "window_ids": _field("window_ids"),
         "n_edits": _field("n_edits"),
         "nucleotide_features": _field("nucleotide_features"),
-        "ref_mean": _field("ref_mean"),
-        "ref_max": _field("ref_max"),
         "target": torch.tensor(targets, dtype=torch.float32),
         "sample_weight": _field("sample_weight", torch.float32),
         "dms_zscore": _field("dms_zscore", torch.float32),
@@ -287,12 +308,20 @@ def rows_to_cache(rows: list[dict], *, mask_leak: bool, hidden_size: int) -> dic
         cache["soft_target"] = torch.tensor(
             [float(row["soft_target"]) for row in rows], dtype=torch.float32
         )
+    if encode_reference:
+        stacked = torch.stack([row["ref_ids"].long() for row in rows])
+        if stacked.ndim != 2 or stacked.shape[1] != REF_MAX_LEN:
+            raise ValueError(f"ref_ids must be [rows, {REF_MAX_LEN}], got {tuple(stacked.shape)}")
+        cache["ref_ids"] = stacked.to(torch.uint8).contiguous()
+    else:
+        cache["ref_mean"] = _field("ref_mean")
+        cache["ref_max"] = _field("ref_max")
+        width = int(cache["ref_mean"].shape[-1])
+        if width != hidden_size:
+            raise ValueError(f"reference embedding width {width} != hidden_size {hidden_size}")
     if all(row.get("teacher_var_mean") is not None for row in rows):
         cache["teacher_var_mean"] = _field("teacher_var_mean")
         cache["teacher_var_max"] = _field("teacher_var_max")
-    width = int(cache["ref_mean"].shape[-1])
-    if width != hidden_size:
-        raise ValueError(f"reference embedding width {width} != hidden_size {hidden_size}")
     return cache
 
 
@@ -412,6 +441,7 @@ class CodeCacheDataset(Dataset):
         self.blob = blob
         self.hidden_size = int(blob["hidden_size"])
         self.mask_leak = bool(blob.get("mask_leak", False))
+        self.encode_reference = bool(blob.get("encode_reference", False))
         splits = list(blob.get("split", ["train"] * len(blob["genes"])))
         if split is None:
             self.indices = list(range(len(splits)))
@@ -433,8 +463,6 @@ class CodeCacheDataset(Dataset):
             "window_ids": self.blob["window_ids"][index],
             "n_edits": self.blob["n_edits"][index],
             "nucleotide_features": self.blob["nucleotide_features"][index],
-            "ref_mean": self.blob["ref_mean"][index],
-            "ref_max": self.blob["ref_max"][index],
             "target": self.blob["target"][index],
             "sample_weight": self.blob["sample_weight"][index],
             "dms_zscore": self.blob["dms_zscore"][index],
@@ -444,6 +472,11 @@ class CodeCacheDataset(Dataset):
             "protein_id": self.blob["protein_ids"][index],
             "channel": self.blob["channels"][index],
         }
+        if self.encode_reference:
+            row["ref_ids"] = self.blob["ref_ids"][index].long()
+        else:
+            row["ref_mean"] = self.blob["ref_mean"][index]
+            row["ref_max"] = self.blob["ref_max"][index]
         if self._has_soft:
             row["soft_target"] = self.blob["soft_target"][index]
         if self._has_teacher_var:

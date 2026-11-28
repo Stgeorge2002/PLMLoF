@@ -8,6 +8,9 @@
       --codes mutation_codes.tsv.gz \\
       --output predictions_codes.tsv
 
+A sequence-mode checkpoint omits ``--ref-store``. It reads the reference
+FASTA, translates each gene, and scores the MutCode list.
+
 ``[]`` is reported as score 0. Every other row is the student. ESM2 is not
 loaded. ``lof_p`` / ``lof_q`` stay empty until nulls are rescored with this
 student.
@@ -32,7 +35,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", type=Path, required=True, help="Checkpoint or outputs/lof_code directory")
     parser.add_argument("--reference", type=Path, required=True)
-    parser.add_argument("--ref-store", type=Path, required=True)
+    parser.add_argument("--ref-store", type=Path, default=None, help="ESM2 reference store. Omit for a sequence-mode checkpoint.")
     parser.add_argument("--codes", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", type=str, default="cpu")

@@ -71,20 +71,29 @@ def _wreck_fields(ref_dna: str, row: dict) -> tuple[str, str, str]:
 def score_codes(
     table: str | Path,
     reference_fasta: str | Path,
-    ref_store: str | Path,
+    ref_store: str | Path | None,
     model: str | Path,
     *,
     device: torch.device | None = None,
     batch_size: int = 256,
     identity_short_circuit: bool = True,
 ) -> list[dict]:
-    """One result dict per code-table row, in file order."""
+    """One result dict per code-table row, in file order.
+
+    A sequence-mode checkpoint reads the translated reference itself and
+    ignores ``ref_store``. An embedding-mode checkpoint requires the store.
+    """
     device = device or torch.device("cpu")
     nets = load_code_students(model, device)
     hidden = nets[0].hidden_size
     leak = bool(nets[0].mask_leak)
+    encode_reference = bool(nets[0].encode_reference)
     sequences = read_fasta(reference_fasta)
-    store = load_ref_store(ref_store)
+    store = None
+    if not encode_reference:
+        if ref_store is None:
+            raise ValueError("this checkpoint reads ESM2 reference vectors; pass ref_store")
+        store = load_ref_store(ref_store)
     parsed = list(iter_code_table(table))
 
     rows: list[dict] = []
@@ -93,13 +102,15 @@ def score_codes(
         gene = raw["gene"]
         if gene not in sequences:
             raise KeyError(f"{gene} is not in {reference_fasta}")
-        if gene not in store:
-            raise KeyError(f"{gene} is not in the reference embedding store {ref_store}")
-        mean, maximum = store[gene]
-        if int(mean.shape[-1]) != hidden:
-            raise ValueError(
-                f"reference embedding width {mean.shape[-1]} != code student hidden size {hidden}"
-            )
+        mean = maximum = None
+        if store is not None:
+            if gene not in store:
+                raise KeyError(f"{gene} is not in the reference embedding store {ref_store}")
+            mean, maximum = store[gene]
+            if int(mean.shape[-1]) != hidden:
+                raise ValueError(
+                    f"reference embedding width {mean.shape[-1]} != code student hidden size {hidden}"
+                )
         row = row_from_dna_codes(
             sequences[gene],
             raw["codes"],
@@ -111,6 +122,7 @@ def score_codes(
             mask_leak=leak,
             reference_sha256=raw["reference_sha256"],
             target_sha256=raw["target_sha256"],
+            encode_reference=encode_reference,
         )
         row["sample"] = raw["sample"]
         row["ref_dna"] = sequences[gene]
@@ -121,7 +133,12 @@ def score_codes(
     scores: dict[int, tuple[float, float]] = {}
     for start in range(0, len(model_slots), batch_size):
         slots = model_slots[start : start + batch_size]
-        batch = collate_code_batch([{key: rows[slot][key] for key in _BATCH_KEYS} for slot in slots])
+        batch_keys = [key for key in _BATCH_KEYS if key not in {"ref_mean", "ref_max"}]
+        if encode_reference:
+            batch_keys.append("ref_ids")
+        else:
+            batch_keys.extend(["ref_mean", "ref_max"])
+        batch = collate_code_batch([{key: rows[slot][key] for key in batch_keys} for slot in slots])
         mean, sd = ensemble_scores(nets, batch, device)
         for index, slot in enumerate(slots):
             scores[slot] = (float(mean[index]), float(sd[index]))
