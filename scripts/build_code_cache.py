@@ -38,6 +38,7 @@ from pathlib import Path
 import pandas as pd
 import torch
 
+from plmlof.code_tokens import EDIT_WIDTHS
 from plmlof.code_data import (
     assign_splits,
     attach_store,
@@ -192,16 +193,44 @@ def main() -> None:
             "No soft targets. The student will train on hard targets only. "
             "Score the 8M cache with scripts/score_teacher_cache.py and pass --soft-targets to distill."
         )
+    groups: dict[int, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(int(row["edit_num"].shape[0]), []).append(row)
+    if args.output.suffix == ".pt":
+        if len(groups) != 1:
+            raise SystemExit(
+                f"rows span edit widths {sorted(groups)}. "
+                "Pass a directory as --output so each width is saved on its own."
+            )
+        _write_cache(args.output, rows, hidden, args.mask_leak, args.encode_reference)
+        return
+    args.output.mkdir(parents=True, exist_ok=True)
+    written = []
+    for width in EDIT_WIDTHS:
+        bucket = groups.get(width)
+        if not bucket:
+            logger.info("width %s has no rows", width)
+            continue
+        dest = args.output / f"w{width}.pt"
+        _write_cache(dest, bucket, hidden, args.mask_leak, args.encode_reference)
+        written.append(width)
+    logger.info("Ladder widths written: %s", written)
+
+
+def _write_cache(path: Path, rows: list[dict], hidden: int, mask_leak: bool, encode_reference: bool) -> None:
     cache = rows_to_cache(
         rows,
-        mask_leak=args.mask_leak,
+        mask_leak=mask_leak,
         hidden_size=hidden,
-        encode_reference=args.encode_reference,
+        encode_reference=encode_reference,
     )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(cache, args.output)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(cache, path)
     counts = {name: cache["split"].count(name) for name in ("train", "val", "test")}
-    logger.info("Wrote %s  rows=%s  splits=%s  D=%s", args.output, len(rows), counts, hidden)
+    logger.info(
+        "Wrote %s  rows=%s  width=%s  splits=%s",
+        path, len(rows), cache["max_edits"], counts,
+    )
 
 
 if __name__ == "__main__":

@@ -249,6 +249,9 @@ def rows_to_cache(
     """
     if not rows:
         raise ValueError("no rows to cache")
+    widths = {int(row["edit_num"].shape[0]) for row in rows}
+    if len(widths) != 1:
+        raise ValueError(f"a cache holds one edit width, got {sorted(widths)}")
     have_ids = [row.get("ref_ids") is not None for row in rows]
     if encode_reference is None:
         encode_reference = all(have_ids)
@@ -285,6 +288,7 @@ def rows_to_cache(
         "encode_reference": bool(encode_reference),
         "mask_leak": bool(mask_leak),
         "hidden_size": int(hidden_size),
+        "max_edits": int(rows[0]["edit_num"].shape[0]),
         "edit_num": _field("edit_num"),
         "edit_mask": _field("edit_mask"),
         "inserted_ids": _field("inserted_ids"),
@@ -442,6 +446,7 @@ class CodeCacheDataset(Dataset):
         self.hidden_size = int(blob["hidden_size"])
         self.mask_leak = bool(blob.get("mask_leak", False))
         self.encode_reference = bool(blob.get("encode_reference", False))
+        self.max_edits = int(blob.get("max_edits", blob["edit_num"].shape[1]))
         splits = list(blob.get("split", ["train"] * len(blob["genes"])))
         if split is None:
             self.indices = list(range(len(splits)))

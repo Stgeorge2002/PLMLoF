@@ -15,7 +15,9 @@ from dataclasses import dataclass
 
 import torch
 
-MAX_EDITS = 16
+# One model per width. A gene is scored by the smallest width that holds its list.
+EDIT_WIDTHS = (16, 32, 64, 128, 256, 512, 1024, 2048)
+MAX_EDITS = EDIT_WIDTHS[-1]
 INSERT_LEN = 12
 DELETE_LEN = 12
 WINDOW = 21  # odd; edit start sits in the middle when the reference allows it
@@ -43,6 +45,15 @@ OP_COMPLEX = 5
 
 ALPHABET_DNA = 0
 ALPHABET_AA = 1
+
+
+def width_for(n_edits: int) -> int:
+    """Smallest ladder width that can hold this many triples. Empty lists use 16."""
+    count = max(int(n_edits), 1)
+    for width in EDIT_WIDTHS:
+        if count <= width:
+            return width
+    return MAX_EDITS
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +194,7 @@ def featurize(
     edits: list,
     *,
     alphabet: str,
+    max_edits: int | None = None,
 ) -> CodeFeatures:
     """Pad one edit list into the tensors the encoder consumes.
 
@@ -195,13 +207,16 @@ def featurize(
     alphabet_id = {"dna": ALPHABET_DNA, "aa": ALPHABET_AA}[alphabet]
     triples = _as_triples(edits)
     _check_edits(len(reference), triples)
-    kept = triples[:MAX_EDITS]
+    width = width_for(len(triples)) if max_edits is None else int(max_edits)
+    if width not in EDIT_WIDTHS:
+        raise ValueError(f"edit width must be one of {EDIT_WIDTHS}, got {width}")
+    kept = triples[:width]
 
-    edit_num = torch.zeros(MAX_EDITS, NUMERIC_DIM, dtype=torch.float32)
-    edit_mask = torch.zeros(MAX_EDITS, dtype=torch.bool)
-    inserted_ids = torch.zeros(MAX_EDITS, INSERT_LEN, dtype=torch.long)
-    deleted_ids = torch.zeros(MAX_EDITS, DELETE_LEN, dtype=torch.long)
-    window_ids = torch.zeros(MAX_EDITS, WINDOW, dtype=torch.long)
+    edit_num = torch.zeros(width, NUMERIC_DIM, dtype=torch.float32)
+    edit_mask = torch.zeros(width, dtype=torch.bool)
+    inserted_ids = torch.zeros(width, INSERT_LEN, dtype=torch.long)
+    deleted_ids = torch.zeros(width, DELETE_LEN, dtype=torch.long)
+    window_ids = torch.zeros(width, WINDOW, dtype=torch.long)
     ref_len = float(len(reference))
 
     for slot, (start, delete_length, inserted) in enumerate(kept):

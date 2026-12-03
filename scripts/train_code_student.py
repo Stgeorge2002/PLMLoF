@@ -53,7 +53,10 @@ def _train_one(
         )
     if train_ds.hidden_size != val_ds.hidden_size:
         raise SystemExit("train and val hidden sizes differ")
-    batch = int(train_cfg.get("batch_size", 256))
+    # Wider edit rows cost more activation memory. 256 is the 16-slot batch.
+    base_batch = int(train_cfg.get("batch_size", 256))
+    batch = max(1, int(base_batch * 16 / max(train_ds.max_edits, 16)))
+    logger.info("width %s batch %s", train_ds.max_edits, batch)
     train_loader = DataLoader(
         train_ds, batch_size=batch, shuffle=True, collate_fn=collate_code_batch,
     )
@@ -94,6 +97,7 @@ def _train_one(
         embed_loss_weight=float(train_cfg.get("embed_loss_weight", 0.0)),
     )
     trainer.model_config["mask_leak"] = bool(train_ds.mask_leak)
+    trainer.model_config["max_edits"] = int(train_ds.max_edits)
     best = trainer.train(
         max_epochs=int(train_cfg.get("max_epochs", 40)),
         learning_rate=float(train_cfg.get("learning_rate", 3e-4)),
@@ -104,6 +108,18 @@ def _train_one(
     )
     (output_dir / "model_config.json").write_text(json.dumps(trainer.model_config, indent=2))
     logger.info("seed %s best %s", seed, {k: round(v, 4) for k, v in best.items() if isinstance(v, float)})
+
+
+def _caches(path: Path) -> list[tuple[int, Path]]:
+    """One cache file, or a directory of ``w16.pt``, ``w32.pt``, ..."""
+    if path.is_file():
+        return [(0, path)]
+    found = []
+    for child in sorted(path.glob("w*.pt")):
+        found.append((int(child.stem[1:]), child))
+    if not found:
+        raise SystemExit(f"no w*.pt caches in {path}")
+    return found
 
 
 def main() -> None:
@@ -129,8 +145,12 @@ def main() -> None:
     if args.distill_alpha is not None:
         train_cfg["distill_alpha"] = args.distill_alpha
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    for seed in args.seeds:
-        _train_one(args.cache, args.output_dir / f"seed{seed}", seed, model_cfg, train_cfg, device)
+    caches = _caches(args.cache)
+    ladder = args.cache.is_dir()
+    for width, cache in caches:
+        dest_root = args.output_dir / f"w{width}" if ladder else args.output_dir
+        for seed in args.seeds:
+            _train_one(cache, dest_root / f"seed{seed}", seed, model_cfg, train_cfg, device)
 
 
 if __name__ == "__main__":
