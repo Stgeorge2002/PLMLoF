@@ -11,9 +11,17 @@ from pathlib import Path
 
 import torch
 
-from plmlof.code_data import collate_code_batch, iter_code_table, load_ref_store, row_from_dna_codes
+from plmlof.code_data import (
+    canonical_codes,
+    collate_code_batch,
+    iter_code_table,
+    load_ref_store,
+    row_from_dna_codes,
+)
 from plmlof.code_model import ensemble_scores, load_code_students
-from plmlof.mutcode import read_fasta
+from plmlof.code_tokens import REF_MAX_LEN
+from plmlof.mutcode import parse_codes, read_fasta
+from plmlof.windows import edits_in_span, reference_windows
 from plmlof.wreck import wreck_grade
 
 OUTPUT_FIELDS = (
@@ -126,22 +134,56 @@ def score_codes(
         )
         row["sample"] = raw["sample"]
         row["ref_dna"] = sequences[gene]
+        if encode_reference and len(row["ref_protein"]) > REF_MAX_LEN:
+            parsed_edits = parse_codes(raw["codes"])
+            pieces = []
+            for start, end, _ref_slice, _var_slice in reference_windows(
+                row["ref_protein"], row["var_protein"], REF_MAX_LEN, parsed_edits,
+            ):
+                dna = sequences[gene][start * 3 : end * 3]
+                if not dna:
+                    continue
+                local = edits_in_span(parsed_edits, start * 3, end * 3)
+                if not local:
+                    continue
+                pieces.append(
+                    row_from_dna_codes(
+                        dna,
+                        canonical_codes(local),
+                        gene=gene,
+                        target=float(row["target"]),
+                        sample_weight=raw["sample_weight"],
+                        ref_mean=mean,
+                        ref_max=maximum,
+                        mask_leak=leak,
+                        encode_reference=True,
+                    )
+                )
+            row["windows"] = pieces
         rows.append(row)
         if not (identity_short_circuit and int(row["n_edits"]) == 0):
             model_slots.append(len(rows) - 1)
 
     scores: dict[int, tuple[float, float]] = {}
-    for start in range(0, len(model_slots), batch_size):
-        slots = model_slots[start : start + batch_size]
+    flat: list[tuple[int, dict]] = []
+    for slot in model_slots:
+        pieces = rows[slot]["windows"] if "windows" in rows[slot] else [rows[slot]]
+        for piece in pieces:
+            flat.append((slot, piece))
+    for start in range(0, len(flat), batch_size):
+        chunk = flat[start : start + batch_size]
         batch_keys = [key for key in _BATCH_KEYS if key not in {"ref_mean", "ref_max"}]
         if encode_reference:
             batch_keys.append("ref_ids")
         else:
             batch_keys.extend(["ref_mean", "ref_max"])
-        batch = collate_code_batch([{key: rows[slot][key] for key in batch_keys} for slot in slots])
+        batch = collate_code_batch([{key: piece[key] for key in batch_keys} for _slot, piece in chunk])
         mean, sd = ensemble_scores(nets, batch, device)
-        for index, slot in enumerate(slots):
-            scores[slot] = (float(mean[index]), float(sd[index]))
+        for index, (slot, _piece) in enumerate(chunk):
+            score = float(mean[index])
+            current = scores.get(slot)
+            if current is None or score > current[0]:
+                scores[slot] = (score, float(sd[index]))
 
     results: list[dict] = []
     for slot, (raw, row) in enumerate(zip(parsed, rows)):

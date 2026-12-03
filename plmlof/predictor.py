@@ -17,6 +17,7 @@ from plmlof.domains import SURE_MIN, DomainIndex
 from plmlof.embed import embed_unique_sequences, resolve_amp_dtype
 from plmlof.encoders import esm2_for_task
 from plmlof.inference.vcf_handler import VariantRecord, parse_fasta_pairs, parse_protein_fasta
+from plmlof.windows import slice_pair
 from plmlof.model import TaskNet
 from plmlof.quantize_encoder import apply_weight_only_quantize, load_encoder_int8_bnb
 from plmlof.stats import benjamini_hochberg, empirical_p
@@ -271,9 +272,9 @@ class Predictor:
         return mean, stacked.std(0, correction=0).numpy()
 
     def _normalize_pair(self, rec: VariantRecord) -> tuple[str, str]:
-        ref = rec.ref_protein.replace("*", "")[: self.max_seq_length]
-        var = rec.var_protein.replace("*", "")[: self.max_seq_length]
-        return ref, var
+        # Stars are translation markers. The 1,024 cap is applied per window
+        # in slice_pair, so a longer gene is not discarded here.
+        return rec.ref_protein.replace("*", ""), rec.var_protein.replace("*", "")
 
     def _classify_pair(
         self,
@@ -328,13 +329,23 @@ class Predictor:
                 routes.append("model")
 
         model_idx = [i for i, r in enumerate(routes) if r == "model"]
-        need_seqs = unique_in_order(
-            [refs_all[i] for i in model_idx] + [vars_all[i] for i in model_idx]
-        )
-        # Gallery / in-family for non-model rows still wants ref pooled if gallery exists.
+        windows: list[tuple[int, str, str]] = []
+        for index in model_idx:
+            for ref_piece, var_piece in slice_pair(
+                refs_all[index], vars_all[index], self.max_seq_length,
+            ):
+                if not ref_piece:
+                    continue
+                windows.append((index, ref_piece, var_piece if var_piece else "X"))
+        need_seqs = unique_in_order([piece for _, ref_piece, var_piece in windows for piece in (ref_piece, var_piece)])
+        # Gallery / in-family for non-model rows still wants the reference prefix.
         if self.gallery is not None:
             need_seqs = unique_in_order(
-                need_seqs + [refs_all[i] for i, r in enumerate(routes) if r != "model"]
+                need_seqs + [
+                    refs_all[index][: self.max_seq_length]
+                    for index, route in enumerate(routes)
+                    if route != "model"
+                ]
             )
 
         n_pair_slots = len(records) * 2
@@ -358,7 +369,13 @@ class Predictor:
             and model_idx
             and self.device.type == "cuda"
         ):
-            self._score_indices(records, refs_all, vars_all, wreck_all, [model_idx[0]])
+            owner, ref_piece, var_piece = windows[0]
+            self._score_pairs(
+                [ref_piece],
+                [var_piece],
+                [wreck_all[owner]],
+                [records[owner]],
+            )
             self._compile_warmed = True
 
         results = [None] * len(records)  # type: list[dict | None]
@@ -374,8 +391,8 @@ class Predictor:
                 score = float(prior) if prior is not None else 1.0
                 sd, p_emp = 0.0, 0.0
             in_fam, nearest, sim = False, "", float("nan")
-            if self.gallery is not None and refs_all[i] in self._seq_pool:
-                rm, _ = self._gather_pooled([refs_all[i]])
+            if self.gallery is not None and refs_all[i][: self.max_seq_length] in self._seq_pool:
+                rm, _ = self._gather_pooled([refs_all[i][: self.max_seq_length]])
                 in_fam_a, nearest_a, sim_a = in_family_flags(
                     rm.cpu(), self.gallery, self.in_family_threshold,
                 )
@@ -395,18 +412,23 @@ class Predictor:
                 "route": route,
             }
 
-        # Score neural rows in length-sorted batches (less host-side scatter churn).
-        if model_idx:
-            model_idx_sorted = sorted(
-                model_idx,
-                key=lambda i: max(len(refs_all[i]), len(vars_all[i])),
-            )
-            for start in range(0, len(model_idx_sorted), self.batch_size):
-                chunk = model_idx_sorted[start:start + self.batch_size]
-                scored = self._score_indices(records, refs_all, vars_all, wreck_all, chunk)
-                for i, row in zip(chunk, scored):
-                    row["route"] = "model"
-                    results[i] = row
+        # Score each window of a long gene, then keep the highest LoF score.
+        if windows:
+            order = sorted(range(len(windows)), key=lambda i: max(len(windows[i][1]), len(windows[i][2])))
+            best: dict[int, dict] = {}
+            for start in range(0, len(order), self.batch_size):
+                chosen = order[start : start + self.batch_size]
+                owners = [windows[i][0] for i in chosen]
+                refs = [windows[i][1] for i in chosen]
+                vars_ = [windows[i][2] for i in chosen]
+                scored = self._score_pairs(refs, vars_, [wreck_all[i] for i in owners], [records[i] for i in owners])
+                for owner, row in zip(owners, scored):
+                    current = best.get(owner)
+                    if current is None or float(row["lof_score"]) > float(current["lof_score"]):
+                        best[owner] = row
+            for owner, row in best.items():
+                row["route"] = "model"
+                results[owner] = row
 
         # BH over finite neural p-values only; short-circuit keeps its fixed p.
         neural_p = np.array([
@@ -422,18 +444,15 @@ class Predictor:
         assert all(r is not None for r in results)
         return results  # type: ignore[return-value]
 
-    def _score_indices(
+    def _score_pairs(
         self,
+        refs: list[str],
+        vars_: list[str],
+        wrecks: list[tuple[bool, str, float | None]],
         records: list[VariantRecord],
-        refs_all: list[str],
-        vars_all: list[str],
-        wreck_all: list[tuple[bool, str, float | None]],
-        indices: list[int],
     ) -> list[dict]:
-        refs = [refs_all[i] for i in indices]
-        vars_ = [vars_all[i] for i in indices]
         nuc = torch.stack([
-            extract_nucleotide_features(r, v) for r, v in zip(refs, vars_)
+            extract_nucleotide_features(ref, var) for ref, var in zip(refs, vars_)
         ]).to(self.device)
         ref_mean, ref_max = self._gather_pooled(refs)
         var_mean, var_max = self._gather_pooled(vars_)
@@ -444,31 +463,31 @@ class Predictor:
                 ref_mean.cpu(), self.gallery, self.in_family_threshold,
             )
         else:
-            in_fam = np.ones(len(indices), dtype=bool)
-            nearest = [""] * len(indices)
-            sim = np.ones(len(indices))
+            in_fam = np.ones(len(refs), dtype=bool)
+            nearest = [""] * len(refs)
+            sim = np.ones(len(refs))
 
         if self.nulls is not None:
             p = empirical_p(mean, self.nulls)
             p = np.where(in_fam, p, np.nan)
         else:
-            p = np.full(len(indices), np.nan)
+            p = np.full(len(refs), np.nan)
 
         out = []
-        for j, i in enumerate(indices):
-            structural, kind, prior = wreck_all[i]
+        for index, record in enumerate(records):
+            structural, kind, prior = wrecks[index]
             out.append({
-                "gene": records[i].gene,
+                "gene": record.gene,
                 "wreck": structural,
                 "wreck_kind": kind,
                 "wreck_prior": float(prior) if prior is not None else float("nan"),
-                "lof_score": float(mean[j]),
-                "lof_sd": float(sd[j]),
-                "lof_p": float(p[j]),
+                "lof_score": float(mean[index]),
+                "lof_sd": float(sd[index]),
+                "lof_p": float(p[index]),
                 "lof_q": float("nan"),
-                "in_family": bool(in_fam[j]),
-                "nearest_train_gene": nearest[j],
-                "ref_cosine": float(sim[j]),
+                "in_family": bool(in_fam[index]),
+                "nearest_train_gene": nearest[index],
+                "ref_cosine": float(sim[index]),
             })
         return out
 

@@ -91,6 +91,34 @@ def _rows_from_parquet(args: argparse.Namespace) -> tuple[list[dict], int]:
             z = float(frame["dms_zscore"].iloc[index])
         else:
             z = float("nan")
+        gene = str(frame["gene"].iloc[index]) if "gene" in frame.columns else str(index)
+        target = float(frame["target"].iloc[index])
+        weight = float(frame["sample_weight"].iloc[index]) if "sample_weight" in frame.columns else 1.0
+        protein = str(frame["protein_id"].iloc[index]) if "protein_id" in frame.columns else ""
+        channel = str(frame["channel"].iloc[index]) if "channel" in frame.columns else ""
+        # A ladder parquet already stores the DNA triples. A protein diff would
+        # collapse that list and send a 2,048-triple row into a much smaller width.
+        if "codes" in frame.columns and "ref_dna" in frame.columns:
+            rows.append(
+                row_from_dna_codes(
+                    str(frame["ref_dna"].iloc[index]),
+                    frame["codes"].iloc[index],
+                    gene=gene,
+                    target=target,
+                    sample_weight=weight,
+                    soft_target=soft_value,
+                    is_wreck=wreck,
+                    is_missense=miss,
+                    dms_zscore=z,
+                    protein_id=protein,
+                    channel=channel,
+                    ref_mean=None if args.encode_reference else embeddings["ref_mean"][index],
+                    ref_max=None if args.encode_reference else embeddings["ref_max"][index],
+                    mask_leak=args.mask_leak,
+                    encode_reference=args.encode_reference,
+                )
+            )
+            continue
         rows.append(
             row_from_proteins(
                 str(frame["ref_protein"].iloc[index]),
